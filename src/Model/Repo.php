@@ -1,0 +1,398 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Seha\Model;
+
+use Seha\Unit\UnitError;
+
+/**
+ * Reads and writes the rows of a declared model: bound parameters only,
+ * columns and sorts from the model. The SQL is the same text as in the Go core.
+ */
+final class Repo
+{
+    public const DEFAULT_LIMIT = 50;
+    public const MAX_LIMIT = 100;
+
+    /** @var array<string, mixed> */
+    private array $m;
+    private bool $serial;
+    /** @var list<string> */
+    private array $cols = ['id'];
+    /** @var array<string, string> */
+    private array $types = ['id' => 'key'];
+    private string $select;
+    /** @var \Closure(): \DateTimeImmutable */
+    public \Closure $now;
+    /** @var \Closure(\DateTimeImmutable): string */
+    public \Closure $newId;
+
+    /** @param object $db a Seha\Data\Db, or any object with select, exec and insertId */
+    public function __construct(Models $models, private readonly string $name, private readonly object $db, private readonly string $key)
+    {
+        $m = $models->models[$name] ?? null;
+        if ($m === null) {
+            throw new \InvalidArgumentException("unknown model $name");
+        }
+        if (strlen($key) < 32) {
+            throw new \InvalidArgumentException('cursor key: 32 bytes at least');
+        }
+        $this->m = $m;
+        $this->serial = $m['key'] === 'serial';
+        $this->now = static fn(): \DateTimeImmutable => new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+        $this->newId = self::newId(...);
+        foreach ($m['fields'] as $f) {
+            $this->types[$f['name']] = $f['type'];
+            if (!$f['secret']) {
+                $this->cols[] = $f['name'];
+            }
+        }
+        if ($m['timestamps']) {
+            array_push($this->cols, 'created_at', 'updated_at');
+            $this->types['created_at'] = $this->types['updated_at'] = 'timestamp';
+        }
+        $this->select = 'SELECT ' . implode(', ', array_map(self::q(...), $this->cols)) . ' FROM ' . self::q($m['table']);
+    }
+
+    private static function q(string $name): string
+    {
+        return '"' . $name . '"';
+    }
+
+    private static function invalid(string $path, string $rule): UnitError
+    {
+        return new UnitError('input.invalid', '', [['path' => $path, 'rule' => $rule]]);
+    }
+
+    /** An RFC 9562 version 7 UUID. */
+    public static function newId(\DateTimeImmutable $now): string
+    {
+        $ms = intdiv((int) $now->format('Uu'), 1000);
+        $b = substr(pack('J', $ms << 16), 0, 6) . random_bytes(10);
+        $b[6] = chr(ord($b[6]) & 0x0f | 0x70);
+        $b[8] = chr(ord($b[8]) & 0x3f | 0x80);
+        $h = bin2hex($b);
+        return substr($h, 0, 8) . '-' . substr($h, 8, 4) . '-' . substr($h, 12, 4) . '-' . substr($h, 16, 4) . '-' . substr($h, 20);
+    }
+
+    /** Parses the timestamp forms a database or a client may send; null if not one. */
+    public static function parseTime(mixed $s): ?\DateTimeImmutable
+    {
+        if (!is_string($s) || preg_match('/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?$/D', $s, $m) !== 1) {
+            return null;
+        }
+        $micro = str_pad(substr($m[3] ?? '', 0, 6), 6, '0');
+        $zone = ($m[4] ?? '') === '' || $m[4] === 'Z' ? '+00:00' : $m[4];
+        $t = \DateTimeImmutable::createFromFormat('Y-m-d H:i:s.uP', "$m[1] $m[2].$micro$zone");
+        return $t === false ? null : $t->setTimezone(new \DateTimeZone('UTC'));
+    }
+
+    /** How timestamps are bound: fixed width, so that stored text sorts in time order. */
+    public static function stamp(\DateTimeImmutable $t): string
+    {
+        return $t->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
+    }
+
+    /** The output form: seconds, then the fraction without trailing zeros. */
+    public static function rfc3339(\DateTimeImmutable $t): string
+    {
+        $t = $t->setTimezone(new \DateTimeZone('UTC'));
+        $frac = rtrim($t->format('u'), '0');
+        return $t->format('Y-m-d\TH:i:s') . ($frac === '' ? '' : ".$frac") . 'Z';
+    }
+
+    private static function b64(string $b): string
+    {
+        return rtrim(strtr(base64_encode($b), '+/', '-_'), '=');
+    }
+
+    private static function unb64(string $s): ?string
+    {
+        if (preg_match('/^[A-Za-z0-9_-]*$/D', $s) !== 1) {
+            return null;
+        }
+        $d = base64_decode(strtr($s, '-_', '+/'), true);
+        return $d === false ? null : $d;
+    }
+
+    /** Compact JSON written the way Go's encoder writes it. */
+    private static function goJson(mixed $v): string
+    {
+        $s = json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        return str_replace(['<', '>', '&'], ['<', '>', '&'], $s);
+    }
+
+    /** @param array<string, mixed> $raw @return array<string, mixed> */
+    private function row(array $raw): array
+    {
+        $out = [];
+        foreach ($this->cols as $c) {
+            $v = $raw[$c] ?? null;
+            if ($v === null) {
+                continue;
+            }
+            $t = $this->types[$c];
+            if ($t === 'bool' && is_int($v)) {
+                $v = $v !== 0;
+            } elseif ($t === 'bool' && is_string($v) && ($v === '0' || $v === '1')) {
+                $v = $v === '1';
+            } elseif ($t === 'int' && is_string($v) && preg_match('/^-?\d+$/D', $v) === 1) {
+                $v = (int) $v;
+            } elseif ($t === 'timestamp') {
+                $p = self::parseTime($v);
+                $v = $p === null ? $v : self::rfc3339($p);
+            } elseif ($t === 'key' && $this->serial && is_string($v)) {
+                $v = (int) $v;
+            } elseif ($t === 'key' && is_string($v)) {
+                $v = strtolower($v);
+            }
+            $out[$c] = $v;
+        }
+        return $out;
+    }
+
+    private function fail(\Throwable $e): never
+    {
+        $msg = strtolower($e->getMessage());
+        $code = $e instanceof \PDOException ? (string) ($e->errorInfo[0] ?? '') : '';
+        if (str_contains($msg, 'unique') || $code === '23505') {
+            throw new UnitError('resource.conflict', '', []);
+        }
+        if (str_contains($msg, 'foreign key') || $code === '23503') {
+            throw new UnitError('input.invalid', '', []);
+        }
+        throw new UnitError('system.unavailable', '', []);
+    }
+
+    /** @param list<mixed> $params @return list<array<string, mixed>> */
+    private function rows(string $sql, array $params): array
+    {
+        try {
+            return $this->db->select($sql, $params);
+        } catch (UnitError $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            $this->fail($e);
+        }
+    }
+
+    /** @param list<mixed> $params */
+    private function write(string $sql, array $params, bool $insert = false): int
+    {
+        try {
+            return $insert ? $this->db->insertId($sql, $params) : $this->db->exec($sql, $params);
+        } catch (UnitError $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            $this->fail($e);
+        }
+    }
+
+    /** @return array<string, mixed> the row with this id, or resource.not_found */
+    public function find(string|int $id): array
+    {
+        $rows = $this->rows($this->select . ' WHERE "id" = ? LIMIT 1', [$id]);
+        if ($rows === []) {
+            throw new UnitError('resource.not_found');
+        }
+        return $this->row($rows[0]);
+    }
+
+    /** @param array{m: string, o: string, d: bool, v: mixed, k: mixed} $c */
+    public function sign(array $c): string
+    {
+        $payload = self::goJson(['m' => $c['m'], 'o' => $c['o'], 'd' => $c['d'], 'v' => $c['v'] ?? null, 'k' => $c['k'] ?? null]);
+        return self::b64($payload) . '.' . self::b64(hash_hmac('sha256', $payload, $this->key, true));
+    }
+
+    /** @return array<string, mixed> */
+    private function open(string $s, string $order, bool $desc): array
+    {
+        $parts = explode('.', $s, 2);
+        $payload = self::unb64($parts[0]);
+        $mac = self::unb64($parts[1] ?? '');
+        if (count($parts) !== 2 || strlen($s) > 2048 || $payload === null || $mac === null
+            || !hash_equals(hash_hmac('sha256', $payload, $this->key, true), $mac)) {
+            throw self::invalid('/cursor', 'cursor');
+        }
+        $c = json_decode($payload, true);
+        if (!is_array($c) || ($c['m'] ?? null) !== $this->name || ($c['o'] ?? null) !== $order || ($c['d'] ?? null) !== $desc) {
+            throw self::invalid('/cursor', 'cursor');
+        }
+        return $c;
+    }
+
+    /**
+     * A page of rows and the cursor of the next one ('' on the last page).
+     *
+     * @param array<string, mixed> $filter
+     * @return array{0: list<array<string, mixed>>, 1: string}
+     */
+    public function list(array $filter = [], string $order = '', bool $desc = false, string $cursor = '', int $limit = 0): array
+    {
+        $order = $order === '' ? 'id' : $order;
+        if ($order !== 'id' && !in_array($order, $this->m['order'], true)) {
+            throw self::invalid('/order', 'enum');
+        }
+        $limit = $limit === 0 ? self::DEFAULT_LIMIT : $limit;
+        if ($limit < 1 || $limit > self::MAX_LIMIT) {
+            throw self::invalid('/limit', 'range');
+        }
+        $conds = [];
+        $params = [];
+        $keys = array_map('strval', array_keys($filter));
+        sort($keys, SORT_STRING);
+        foreach ($keys as $k) {
+            if (!in_array($k, $this->m['filter'], true)) {
+                throw self::invalid("/$k", 'unknown_field');
+            }
+            $conds[] = self::q($k) . ' = ?';
+            $params[] = $filter[$k];
+        }
+        [$op, $dir] = $desc ? ['<', 'DESC'] : ['>', 'ASC'];
+        if ($cursor !== '') {
+            $c = $this->open($cursor, $order, $desc);
+            $v = $c['v'] ?? null;
+            if (($this->types[$order] ?? '') === 'timestamp' && is_string($v)) {
+                $t = self::parseTime($v);
+                $v = $t === null ? $v : self::stamp($t);
+            }
+            if ($order === 'id') {
+                $conds[] = "\"id\" $op ?";
+                $params[] = $c['k'] ?? null;
+            } else {
+                $col = self::q($order);
+                $conds[] = "($col $op ? OR ($col = ? AND \"id\" $op ?))";
+                array_push($params, $v, $v, $c['k'] ?? null);
+            }
+        }
+        $sql = $this->select;
+        if ($conds !== []) {
+            $sql .= ' WHERE ' . implode(' AND ', $conds);
+        }
+        $sql .= ' ORDER BY ' . self::q($order) . " $dir";
+        if ($order !== 'id') {
+            $sql .= ", \"id\" $dir";
+        }
+        $sql .= ' LIMIT ' . ($limit + 1);
+        $rows = array_map($this->row(...), $this->rows($sql, $params));
+        $next = '';
+        if (count($rows) > $limit) {
+            $rows = array_slice($rows, 0, $limit);
+            $last = $rows[$limit - 1];
+            $next = $this->sign(['m' => $this->name, 'o' => $order, 'd' => $desc, 'v' => $last[$order] ?? null, 'k' => $last['id'] ?? null]);
+        }
+        return [$rows, $next];
+    }
+
+    /** @return array<string, mixed>|null */
+    private function field(string $name): ?array
+    {
+        foreach ($this->m['fields'] as $f) {
+            if ($f['name'] === $name) {
+                return $f;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @param array<string, mixed> $fixed
+     * @return array<string, mixed>
+     */
+    private function values(array $input, array $fixed, bool $create): array
+    {
+        $vals = [];
+        foreach ($input as $k => $v) {
+            $f = $this->field((string) $k);
+            if ($f === null || $f['readonly']) {
+                throw self::invalid("/$k", 'unknown_field');
+            }
+            $vals[$k] = $v;
+        }
+        foreach ($fixed as $k => $v) {
+            $f = $this->field((string) $k);
+            if ($f === null || !$f['readonly']) {
+                throw new \LogicException("fixed value for $k: only readonly fields are set apart from the input");
+            }
+            $vals[$k] = $v;
+        }
+        if ($create) {
+            foreach ($this->m['fields'] as $f) {
+                if (!array_key_exists($f['name'], $vals) && $f['default'] !== null && $f['default'] !== 'now') {
+                    $vals[$f['name']] = $f['default'];
+                }
+            }
+        }
+        return $vals;
+    }
+
+    /**
+     * Inserts a row from the validated model:<m>.create input; $fixed holds the
+     * readonly fields, named one by one by the controller.
+     *
+     * @param array<string, mixed> $input
+     * @param array<string, mixed> $fixed
+     * @return array<string, mixed>
+     */
+    public function create(array $input, array $fixed = []): array
+    {
+        $vals = $this->values($input, $fixed, true);
+        $now = ($this->now)();
+        $id = null;
+        if (!$this->serial) {
+            $id = $vals['id'] = ($this->newId)($now);
+        }
+        if ($this->m['timestamps']) {
+            $vals['created_at'] = $vals['updated_at'] = self::stamp($now);
+        }
+        $keys = array_map('strval', array_keys($vals));
+        sort($keys, SORT_STRING);
+        $sql = 'INSERT INTO ' . self::q($this->m['table']) . ' (' . implode(', ', array_map(self::q(...), $keys)) . ') VALUES ('
+            . implode(', ', array_fill(0, count($keys), '?')) . ')';
+        $params = array_map(static fn($k) => $vals[$k], $keys);
+        if ($this->serial) {
+            $id = $this->write($sql, $params, true);
+        } else {
+            $this->write($sql, $params);
+        }
+        return $this->find($id);
+    }
+
+    /**
+     * Changes the fields of the validated model:<m>.update input.
+     *
+     * @param array<string, mixed> $input
+     * @return array<string, mixed>
+     */
+    public function update(string|int $id, array $input): array
+    {
+        $vals = $this->values($input, [], false);
+        if ($this->m['timestamps']) {
+            $vals['updated_at'] = self::stamp(($this->now)());
+        }
+        if ($vals === []) {
+            return $this->find($id);
+        }
+        $keys = array_map('strval', array_keys($vals));
+        sort($keys, SORT_STRING);
+        $sql = 'UPDATE ' . self::q($this->m['table']) . ' SET ' . implode(', ', array_map(static fn($k) => self::q($k) . ' = ?', $keys)) . ' WHERE "id" = ?';
+        $params = array_map(static fn($k) => $vals[$k], $keys);
+        $params[] = $id;
+        if ($this->write($sql, $params) === 0) {
+            throw new UnitError('resource.not_found');
+        }
+        return $this->find($id);
+    }
+
+    /** @return array{id: string|int} */
+    public function delete(string|int $id): array
+    {
+        if ($this->write('DELETE FROM ' . self::q($this->m['table']) . ' WHERE "id" = ?', [$id]) === 0) {
+            throw new UnitError('resource.not_found');
+        }
+        return ['id' => $id];
+    }
+}

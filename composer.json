@@ -1,0 +1,16 @@
+{
+    "name": "seha/core",
+    "description": "SEHA core for PHP",
+    "type": "library",
+    "license": "MIT OR Apache-2.0",
+    "require": {
+        "php": ">=8.3",
+        "ext-sodium": "*",
+        "ext-pdo": "*",
+        "ext-mbstring": "*"
+    },
+    "bin": ["bin/lode.php"],
+    "autoload": {
+        "psr-4": { "Seha\\": "src/" }
+    }
+}
