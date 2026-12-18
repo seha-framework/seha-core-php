@@ -10,6 +10,8 @@ use Seha\I18n;
 /** Models of contract/models/*.toml: strict reading, derived JSON Schemas and first stratum. */
 final class Models
 {
+    use Vein;
+
     public const KINDS = ['', 'create', 'update', 'list', 'deleted', 'query', 'delete'];
     private const QUERY_NAMES = ['cursor', 'limit', 'order', 'desc'];
     public const TEXT_MAX = 65535;
@@ -17,18 +19,22 @@ final class Models
     private const RESERVED = ['id', 'created_at', 'updated_at'];
     private const TYPES = ['string', 'text', 'int', 'bool', 'timestamp', 'enum', 'ref'];
     private const ON_DELETE = ['restrict', 'cascade', 'set_null'];
-    private const MODEL_KEYS = ['model', 'table', 'key', 'timestamps', 'order', 'filter', 'unit', 'verified_by', 'field'];
+    private const MODEL_KEYS = ['model', 'table', 'key', 'timestamps', 'order', 'filter', 'unit', 'verified_by', 'field', 'has', 'seam'];
     private const FIELD_KEYS = ['name', 'type', 'length', 'min_length', 'max_length', 'pattern', 'min', 'max',
-        'values', 'model', 'on_delete', 'required', 'unique', 'default', 'secret', 'readonly', 'index'];
+        'values', 'model', 'on_delete', 'required', 'unique', 'default', 'secret', 'readonly', 'index', 'public'];
 
     /** @var array<string, array<string, mixed>> models by name */
     public array $models = [];
+
+    /** @var array<string, mixed> the account as contract/account.toml extends it */
+    public array $account = ['fields' => []];
 
     public static function load(string $root): self
     {
         $set = new self();
         $dir = "$root/contract/models";
         if (!is_dir($dir)) {
+            $set->account = self::loadAccount($root);
             return $set;
         }
         $names = array_values(array_filter(scandir($dir) ?: [], static fn($n) => $n[0] !== '.'));
@@ -54,6 +60,7 @@ final class Models
         if ($errs !== []) {
             throw new ModelError(implode("\n", $errs));
         }
+        $set->account = self::loadAccount($root);
         $set->check();
         return $set;
     }
@@ -82,6 +89,20 @@ final class Models
                 $unknown[] = "field.$k";
             }
         }
+        foreach (['has' => ['name', 'model', 'by', 'order', 'limit'], 'seam' => ['name', 'where']] as $table => $allowed) {
+            $list = $d[$table] ?? [];
+            if (!is_array($list) || !array_is_list($list)) {
+                $unknown[] = $table;
+                continue;
+            }
+            foreach ($list as $x) {
+                $extra = is_array($x) ? array_values(array_diff(array_keys($x), $allowed)) : [''];
+                sort($extra, SORT_STRING);
+                foreach ($extra as $k) {
+                    $unknown[] = "$table.$k";
+                }
+            }
+        }
         if ($unknown !== []) {
             throw new ModelError(I18n::f('unknown keys: %s', implode(', ', $unknown)));
         }
@@ -95,6 +116,14 @@ final class Models
             'unit' => $d['unit'] ?? '',
             'verified_by' => $d['verified_by'] ?? '',
             'fields' => [],
+            'has' => array_map(static fn(array $h) => [
+                'name' => (string) ($h['name'] ?? ''), 'model' => (string) ($h['model'] ?? ''), 'by' => (string) ($h['by'] ?? ''),
+                'order' => ($h['order'] ?? '') === '' ? 'id' : (string) $h['order'],
+                'limit' => ($h['limit'] ?? 0) === 0 ? self::HAS_LIMIT : (int) $h['limit'],
+            ], $d['has'] ?? []),
+            'seams' => array_map(static fn(array $x) => [
+                'name' => (string) ($x['name'] ?? ''), 'where' => is_array($x['where'] ?? null) ? $x['where'] : [],
+            ], $d['seam'] ?? []),
         ];
         $errs = [];
         if (!is_string($m['model']) || preg_match(self::NAME, $m['model']) !== 1 || str_starts_with($m['model'], 'seha_')) {
@@ -122,6 +151,9 @@ final class Models
                 self::validateField($f);
             } catch (ModelError $e) {
                 $errs[] = I18n::f('field %s: %w', (string) $f['name'], $e->getMessage());
+            }
+            if ($f['public']) {
+                $errs[] = I18n::f('field %s: public is accepted only in contract/account.toml', (string) $f['name']);
             }
             if (isset($seen[$f['name']])) {
                 $errs[] = I18n::f('field %s: declared twice', (string) $f['name']);
@@ -168,6 +200,7 @@ final class Models
             'required' => ($d['required'] ?? false) === true, 'unique' => ($d['unique'] ?? false) === true,
             'default' => $d['default'] ?? null, 'secret' => ($d['secret'] ?? false) === true,
             'readonly' => ($d['readonly'] ?? false) === true, 'index' => ($d['index'] ?? false) === true,
+            'public' => ($d['public'] ?? false) === true,
         ];
     }
 
@@ -326,6 +359,86 @@ final class Models
                 throw new ModelError(I18n::f('model %s: cycle of on_delete = "cascade" references', $n));
             }
         }
+        $errs = [];
+        foreach ($names as $n) {
+            array_push($errs, ...$this->checkVein($this->models[$n]));
+        }
+        if ($errs !== []) {
+            throw new ModelError(implode("\n", $errs));
+        }
+    }
+
+    /** contract/account.toml: the columns a project adds to accounts. @return array<string, mixed> */
+    public static function loadAccount(string $root): array
+    {
+        $p = "$root/contract/account.toml";
+        if (!is_file($p)) {
+            return ['fields' => []];
+        }
+        try {
+            return self::parseAccount((string) file_get_contents($p));
+        } catch (ModelError $e) {
+            throw new ModelError(I18n::f('contract/account.toml: %w', $e->getMessage()));
+        }
+    }
+
+    /** @return array<string, mixed> */
+    public static function parseAccount(string $src): array
+    {
+        try {
+            $d = Toml::parse($src);
+        } catch (\RuntimeException $e) {
+            throw new ModelError($e->getMessage());
+        }
+        $unknown = array_values(array_diff(array_keys($d), ['field']));
+        foreach (is_array($d['field'] ?? null) ? $d['field'] : [] as $f) {
+            foreach (is_array($f) ? array_diff(array_keys($f), self::FIELD_KEYS) : [] as $k) {
+                $unknown[] = "field.$k";
+            }
+        }
+        if ($unknown !== []) {
+            sort($unknown, SORT_STRING);
+            throw new ModelError(I18n::f('unknown keys: %s', implode(', ', $unknown)));
+        }
+        $errs = [];
+        $seen = [];
+        $fields = [];
+        foreach ($d['field'] ?? [] as $raw) {
+            $f = self::field($raw);
+            $n = (string) $f['name'];
+            $fields[] = $f;
+            if (in_array($n, ['id', 'email', 'password_hash', 'scopes', 'disabled'], true)) {
+                $errs[] = I18n::f('field %s: reserved by the account', $n);
+                continue;
+            }
+            if ($f['type'] === 'ref') {
+                $errs[] = I18n::f('field %s: an account field cannot be a ref', $n);
+                continue;
+            }
+            if ($f['public'] && ($f['secret'] || $f['unique'])) {
+                $errs[] = I18n::f('field %s: a public field cannot be secret or unique', $n);
+                continue;
+            }
+            if ($f['required'] && $f['default'] === null) {
+                $errs[] = I18n::f('field %s: a required account field needs a default', $n);
+                continue;
+            }
+            if (isset($seen[$n])) {
+                $errs[] = I18n::f('field %s: declared twice', $n);
+                continue;
+            }
+            $seen[$n] = true;
+            try {
+                self::validateField($f);
+            } catch (ModelError $e) {
+                $errs[] = I18n::f('field %s: %w', $n, $e->getMessage());
+            }
+        }
+        if ($errs !== []) {
+            throw new ModelError(implode("\n", $errs));
+        }
+        return ['model' => 'account', 'table' => 'accounts', 'key' => 'uuid', 'timestamps' => false,
+            'order' => [], 'filter' => [], 'unit' => '', 'verified_by' => '', 'fields' => $fields, 'has' => [], 'seams' => []];
     }
 
     public static function ref(string $model, string $kind): string
@@ -339,10 +452,25 @@ final class Models
         if (!str_starts_with($ref, 'model:')) {
             return null;
         }
-        $parts = explode('.', substr($ref, 6), 2);
+        $rest = substr($ref, 6);
+        $plus = strpos($rest, '+');
+        $extra = $plus === false ? null : substr($rest, $plus + 1);
+        $parts = explode('.', $plus === false ? $rest : substr($rest, 0, $plus), 2);
         $kind = $parts[1] ?? '';
+        if ($extra !== null) {
+            if ($kind !== '' && $kind !== 'list' && $kind !== 'query') {
+                return null;
+            }
+            $prev = '';
+            foreach (explode('+', $extra) as $x) {
+                if (preg_match(self::NAME, $x) !== 1 || strcmp($x, $prev) <= 0) {
+                    return null;
+                }
+                $prev = $x;
+            }
+        }
         if (in_array($kind, self::KINDS, true) && preg_match(self::NAME, $parts[0]) === 1) {
-            return [$parts[0], $kind];
+            return [$parts[0], $extra === null ? $kind : "$kind+$extra"];
         }
         return null;
     }
@@ -390,6 +518,10 @@ final class Models
         $m = $this->models[$name] ?? null;
         if ($m === null) {
             throw new ModelError(I18n::f('unknown model %q', $name));
+        }
+        if (str_contains($kind, '+')) {
+            [$base, $rest] = explode('+', $kind, 2);
+            return $this->veinSchema($name, $base, explode('+', $rest));
         }
         $id = self::ref($name, $kind);
         switch ($kind) {
@@ -486,6 +618,35 @@ final class Models
     private function table(string $model): string
     {
         return $this->models[$model]['table'] ?? $model . 's';
+    }
+
+    /** @param array<string, mixed> $added */
+    public static function accountStratumToml(array $added, string $id): string
+    {
+        $set = (new self())->withModel($added);
+        $q = static fn(string $s): string => I18n::quote($s);
+        $out = "# Generated by lode cut account from contract/account.toml.\n";
+        $out .= 'id          = ' . $q($id) . "\ndescription = " . $q('Account columns') . "\nreversible  = true\n";
+        foreach ($set->columns('account') as $c) {
+            if ($c['name'] === 'id') {
+                continue;
+            }
+            $parts = ['name = ' . $q($c['name']), 'type = ' . $q($c['type'])];
+            if (($c['length'] ?? 0) > 0) {
+                $parts[] = 'length = ' . $c['length'];
+            }
+            foreach (['nullable', 'secret'] as $flag) {
+                if (($c[$flag] ?? false) === true) {
+                    $parts[] = "$flag = true";
+                }
+            }
+            if (($c['default'] ?? null) !== null) {
+                $d = $c['default'];
+                $parts[] = 'default = ' . (is_bool($d) ? ($d ? 'true' : 'false') : (is_string($d) ? $q($d) : (string) $d));
+            }
+            $out .= "\n[[op]]\nadd_column = " . $q('accounts') . "\ncolumn = { " . implode(', ', $parts) . " }\n";
+        }
+        return $out;
     }
 
     public function stratumToml(string $name, string $id): string
@@ -630,21 +791,9 @@ final class Models
             $seen = [];
             foreach ($this->columns($name) as $want) {
                 $seen[$want['name']] = true;
-                $got = $t[$want['name']] ?? null;
-                if ($got === null) {
-                    $out[] = ['model' => $name, 'column' => $want['name'], 'kind' => 'missing'];
-                    continue;
-                }
-                $ref = isset($want['ref']) ? $want['ref'] . '.id' : '';
-                $primary = ($got['primary'] ?? false) === true;
-                $od = static fn($v) => ($v ?? '') === '' ? 'restrict' : $v;
-                if (($got['type'] ?? '') !== $want['type'] || (int) ($got['length'] ?? 0) !== (int) ($want['length'] ?? 0)
-                    || $primary !== (($want['primary'] ?? false) === true)
-                    || (($got['unique'] ?? false) === true) !== (($want['unique'] ?? false) === true)
-                    || ((($got['nullable'] ?? false) === true) && !$primary) !== (($want['nullable'] ?? false) === true)
-                    || ($got['references'] ?? '') !== $ref
-                    || ($ref !== '' && $od($got['on_delete'] ?? '') !== $od($want['on_delete'] ?? ''))) {
-                    $out[] = ['model' => $name, 'column' => $want['name'], 'kind' => 'differs'];
+                $d = self::columnDisagrees($name, $want, $t);
+                if ($d !== null) {
+                    $out[] = $d;
                 }
             }
             $extra = array_values(array_diff(array_map('strval', array_keys($t)), array_keys($seen)));
@@ -653,7 +802,50 @@ final class Models
                 $out[] = ['model' => $name, 'column' => $c, 'kind' => 'extra'];
             }
         }
+        if (($this->account['fields'] ?? []) !== []) {
+            $t = $tables['accounts'] ?? null;
+            if ($sqlOnly || ($bySql['accounts'] ?? false)) {
+                $out[] = ['model' => 'account', 'kind' => 'sql', 'table' => 'accounts'];
+            } elseif ($t === null) {
+                $out[] = ['model' => 'account', 'kind' => 'no_table', 'table' => 'accounts'];
+            } else {
+                $view = (new self())->withModel(['model' => 'account', 'table' => 'accounts', 'key' => 'uuid',
+                    'timestamps' => false, 'order' => [], 'filter' => [], 'unit' => '', 'verified_by' => '',
+                    'fields' => $this->account['fields'], 'has' => [], 'seams' => []]);
+                foreach (array_slice($view->columns('account'), 1) as $want) {
+                    $d = self::columnDisagrees('account', $want, $t);
+                    if ($d !== null) {
+                        $out[] = $d;
+                    }
+                }
+            }
+        }
         return $out;
+    }
+
+    /**
+     * @param array<string, mixed> $want
+     * @param array<string, array<string, mixed>> $t
+     * @return array<string, string>|null
+     */
+    private static function columnDisagrees(string $model, array $want, array $t): ?array
+    {
+        $got = $t[$want['name']] ?? null;
+        if ($got === null) {
+            return ['model' => $model, 'column' => $want['name'], 'kind' => 'missing'];
+        }
+        $ref = isset($want['ref']) ? $want['ref'] . '.id' : '';
+        $primary = ($got['primary'] ?? false) === true;
+        $od = static fn($v) => ($v ?? '') === '' ? 'restrict' : $v;
+        if (($got['type'] ?? '') !== $want['type'] || (int) ($got['length'] ?? 0) !== (int) ($want['length'] ?? 0)
+            || $primary !== (($want['primary'] ?? false) === true)
+            || (($got['unique'] ?? false) === true) !== (($want['unique'] ?? false) === true)
+            || ((($got['nullable'] ?? false) === true) && !$primary) !== (($want['nullable'] ?? false) === true)
+            || ($got['references'] ?? '') !== $ref
+            || ($ref !== '' && $od($got['on_delete'] ?? '') !== $od($want['on_delete'] ?? ''))) {
+            return ['model' => $model, 'column' => $want['name'], 'kind' => 'differs'];
+        }
+        return null;
     }
 
     /**

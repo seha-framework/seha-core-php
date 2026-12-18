@@ -29,7 +29,7 @@ final class Repo
     public \Closure $newId;
 
     /** @param object $db a Seha\Data\Db, or any object with select, exec and insertId */
-    public function __construct(Models $models, private readonly string $name, private readonly object $db, private readonly string $key)
+    public function __construct(private readonly Models $models, private readonly string $name, private readonly object $db, private readonly string $key)
     {
         $m = $models->models[$name] ?? null;
         if ($m === null) {
@@ -229,7 +229,8 @@ final class Repo
      * @param array<string, mixed> $filter
      * @return array{0: list<array<string, mixed>>, 1: string}
      */
-    public function list(array $filter = [], string $order = '', bool $desc = false, string $cursor = '', int $limit = 0): array
+    public function list(array $filter = [], string $order = '', bool $desc = false, string $cursor = '', int $limit = 0,
+        array $with = [], array $seams = [], array $args = []): array
     {
         $order = $order === '' ? 'id' : $order;
         if ($order !== 'id' && !in_array($order, $this->m['order'], true)) {
@@ -249,6 +250,18 @@ final class Repo
             }
             $conds[] = self::q($k) . ' = ?';
             $params[] = $filter[$k];
+        }
+        $this->checkWith($with);
+        foreach ($this->applySeams($seams, $args) as [$col, $op, $v]) {
+            if ($op === 'null') {
+                $conds[] = self::q($col) . ($v === true ? ' IS NULL' : ' IS NOT NULL');
+            } elseif ($op === 'in') {
+                $conds[] = self::q($col) . ' IN (' . implode(', ', array_fill(0, count($v), '?')) . ')';
+                array_push($params, ...$v);
+            } else {
+                $conds[] = self::q($col) . ' ' . self::SEAM_SQL[$op] . ' ?';
+                $params[] = $v;
+            }
         }
         [$op, $dir] = $desc ? ['<', 'DESC'] : ['>', 'ASC'];
         if ($cursor !== '') {
@@ -283,7 +296,223 @@ final class Repo
             $last = $rows[$limit - 1];
             $next = $this->sign(['m' => $this->name, 'o' => $order, 'd' => $desc, 'v' => $last[$order] ?? null, 'k' => $last['id'] ?? null]);
         }
+        $this->load($rows, $with);
         return [$rows, $next];
+    }
+
+    private const SEAM_SQL = ['eq' => '=', 'ne' => '!=', 'lt' => '<', 'le' => '<=', 'gt' => '>', 'ge' => '>='];
+
+    /** find followed by load. @param list<string> $with @return array<string, mixed> */
+    public function findWith(string|int $id, array $with): array
+    {
+        $row = $this->find($id);
+        if ($with !== []) {
+            $rows = [$row];
+            $this->load($rows, $with);
+            $row = $rows[0];
+        }
+        return $row;
+    }
+
+    /**
+     * Adds the named relations to rows: one query per relation, whatever the
+     * number of rows, relations in name order.
+     *
+     * @param list<array<string, mixed>> $rows
+     * @param list<string> $with
+     */
+    public function load(array &$rows, array $with): void
+    {
+        $belongs = Models::belongs($this->m);
+        foreach ($this->checkWith($with) as $name) {
+            if (isset($belongs[$name])) {
+                $this->loadBelongs($rows, $name, $belongs[$name]);
+            } else {
+                $this->loadHas($rows, Models::hasNamed($this->m, $name));
+            }
+        }
+    }
+
+    /** @param list<string> $with @return list<string> */
+    private function checkWith(array $with): array
+    {
+        $names = array_values($with);
+        sort($names, SORT_STRING);
+        $belongs = Models::belongs($this->m);
+        foreach ($names as $i => $name) {
+            if ($i > 0 && $names[$i - 1] === $name) {
+                throw self::invalid('/with', 'unique');
+            }
+            $f = $belongs[$name] ?? null;
+            if ($f !== null && $f['model'] === 'account' && $this->models->accountView() !== null) {
+                continue;
+            }
+            if ($f !== null && ($f['model'] === 'account' || !isset($this->models->models[$f['model']])
+                || $this->models->models[$f['model']]['unit'] !== $this->m['unit'])) {
+                $f = null;
+            }
+            if ($f === null && Models::hasNamed($this->m, $name) === null) {
+                throw self::invalid('/with', 'enum');
+            }
+        }
+        return $names;
+    }
+
+    private static function matchKey(mixed $v): string
+    {
+        return is_string($v) ? 's' . strtolower($v) : 'n' . json_encode($v);
+    }
+
+    /** Distinct non-null values of col, sorted. @param list<array<string, mixed>> $rows @return list<mixed> */
+    private static function keys(array $rows, string $col): array
+    {
+        $out = [];
+        foreach ($rows as $row) {
+            $v = $row[$col] ?? null;
+            if ($v === null) {
+                continue;
+            }
+            if (is_string($v)) {
+                $v = strtolower($v);
+            }
+            $out[self::matchKey($v)] = $v;
+        }
+        $out = array_values($out);
+        usort($out, static fn($a, $b) => is_int($a) && is_int($b) ? $a <=> $b : strcmp((string) $a, (string) $b));
+        return $out;
+    }
+
+    private function child(string $name): self
+    {
+        $c = new self($this->models, $name, $this->db, $this->key);
+        $c->now = $this->now;
+        $c->newId = $this->newId;
+        return $c;
+    }
+
+    /** @param list<array<string, mixed>> $rows @param array<string, mixed> $f */
+    private function loadBelongs(array &$rows, string $name, array $f): void
+    {
+        $ids = self::keys($rows, $f['name']);
+        if ($ids === []) {
+            return;
+        }
+        if ($f['model'] === 'account') {
+            $set = new Models();
+            $set->models['account'] = $this->models->accountView();
+            $c = new self($set, 'account', $this->db, $this->key);
+        } else {
+            $c = $this->child($f['model']);
+        }
+        $sql = $c->select . ' WHERE "id" IN (' . implode(', ', array_fill(0, count($ids), '?')) . ') ORDER BY "id" ASC';
+        $found = [];
+        foreach ($c->rows($sql, $ids) as $raw) {
+            $r = $c->row($raw);
+            $found[self::matchKey($r['id'] ?? null)] = $r;
+        }
+        foreach ($rows as &$row) {
+            $v = $row[$f['name']] ?? null;
+            if ($v !== null && isset($found[self::matchKey($v)])) {
+                $row[$name] = $found[self::matchKey($v)];
+            }
+        }
+        unset($row);
+    }
+
+    /** @param list<array<string, mixed>> $rows @param array<string, mixed> $h */
+    private function loadHas(array &$rows, array $h): void
+    {
+        foreach ($rows as &$row) {
+            $row[$h['name']] = [];
+        }
+        unset($row);
+        $ids = self::keys($rows, 'id');
+        if ($ids === []) {
+            return;
+        }
+        $c = $this->child($h['model']);
+        $cols = implode(', ', array_map(self::q(...), $c->cols));
+        $order = self::q($h['order']) . ' ASC' . ($h['order'] !== 'id' ? ', "id" ASC' : '');
+        $by = self::q($h['by']);
+        $sql = "SELECT $cols FROM (SELECT $cols, ROW_NUMBER() OVER (PARTITION BY $by ORDER BY $order) AS \"seha_rank\" FROM "
+            . self::q($c->m['table']) . " WHERE $by IN (" . implode(', ', array_fill(0, count($ids), '?')) . ')) AS "seha_part" WHERE "seha_rank" <= '
+            . $h['limit'] . " ORDER BY $by ASC, \"seha_rank\" ASC";
+        $byParent = [];
+        foreach ($c->rows($sql, $ids) as $raw) {
+            $r = $c->row($raw);
+            $byParent[self::matchKey($r[$h['by']] ?? null)][] = $r;
+        }
+        foreach ($rows as &$row) {
+            $k = self::matchKey($row['id'] ?? null);
+            if (isset($byParent[$k])) {
+                $row[$h['name']] = $byParent[$k];
+            }
+        }
+        unset($row);
+    }
+
+    /** The bound form of a checked JSON value for the column type. */
+    private static function bind(string $type, mixed $v): mixed
+    {
+        if (is_array($v)) {
+            return array_map(static fn($x) => self::bind($type, $x), $v);
+        }
+        if ($type === 'timestamp' && is_string($v)) {
+            $t = self::parseTime($v);
+            return $t === null ? $v : self::stamp($t);
+        }
+        return $v;
+    }
+
+    /**
+     * Checks the seams and their arguments; the conditions to add: column, op, bound value.
+     *
+     * @param list<string> $names
+     * @param array<string, mixed> $args
+     * @return list<array{0: string, 1: string, 2: mixed}>
+     */
+    private function applySeams(array $names, array $args): array
+    {
+        if ($names === [] && $args === []) {
+            return [];
+        }
+        $names = array_values($names);
+        sort($names, SORT_STRING);
+        foreach ($names as $i => $n) {
+            if (($i > 0 && $names[$i - 1] === $n) || Models::seamNamed($this->m, $n) === null) {
+                throw self::invalid('/seam', 'enum');
+            }
+        }
+        try {
+            $params = $this->models->seamParams($this->m, $names);
+        } catch (ModelError) {
+            throw self::invalid('/seam', 'enum');
+        }
+        $extra = array_values(array_diff(array_map('strval', array_keys($args)), array_keys($params)));
+        if ($extra !== []) {
+            sort($extra, SORT_STRING);
+            throw self::invalid('/' . $extra[0], 'unknown_field');
+        }
+        $values = [];
+        foreach ($params as $k => $c) {
+            if (!array_key_exists($k, $args)) {
+                throw self::invalid("/$k", 'required');
+            }
+            [$f] = Models::column($this->m, $c['field']);
+            try {
+                $values[$k] = $this->models->condValue($this->m, $f, $c['field'], $c['op'], $args[$k]);
+            } catch (ModelError) {
+                throw self::invalid("/$k", 'type');
+            }
+        }
+        $out = [];
+        foreach ($names as $n) {
+            foreach ($this->models->seamConds($this->m, Models::seamNamed($this->m, $n)) as $c) {
+                $v = $c['param'] !== '' ? $values[$c['param']] : $c['value'];
+                $out[] = [$c['field'], $c['op'], self::bind($this->types[$c['field']] ?? '', $v)];
+            }
+        }
+        return $out;
     }
 
     /** @return array<string, mixed>|null */

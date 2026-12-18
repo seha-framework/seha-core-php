@@ -309,7 +309,7 @@ final class Cut
         }
         $f = ['name' => $parts[0], 'type' => $parts[1]];
         foreach (array_slice($parts, 2) as $o) {
-            if (in_array($o, ['required', 'unique', 'secret', 'readonly', 'index'], true)) {
+            if (in_array($o, ['required', 'unique', 'secret', 'readonly', 'index', 'public'], true)) {
                 $f[$o] = true;
             } elseif ($f['type'] === 'int' && str_contains($o, '..')) {
                 [$lo, $hi] = explode('..', $o, 2);
@@ -354,13 +354,50 @@ final class Cut
             if (($f['model'] ?? '') !== '') {
                 $b .= "model = {$q($f['model'])}\n";
             }
-            foreach (['required', 'unique', 'secret', 'readonly', 'index'] as $o) {
+            foreach (['required', 'unique', 'secret', 'readonly', 'index', 'public'] as $o) {
                 if ($f[$o] ?? false) {
                     $b .= "$o = true\n";
                 }
             }
         }
         return $b;
+    }
+
+    /**
+     * Adds columns to contract/account.toml and writes their stratum. Nothing
+     * is written if a field is refused.
+     *
+     * @param list<string> $specs
+     * @return list<string>
+     */
+    public static function account(string $root, array $specs, ?\DateTimeImmutable $now = null): array
+    {
+        $now ??= new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+        $current = \Seha\Model\Models::loadAccount($root)['fields'];
+        $added = array_map(self::parseField(...), $specs);
+        $full = self::modelToml('account', array_merge($current, $added));
+        $body = "# Columns added to the account; public = true lets a relation show them.\n";
+        $at = strpos($full, "\n[[field]]");
+        if ($at !== false) {
+            $body .= substr($full, $at);
+        }
+        $parsed = \Seha\Model\Models::parseAccount($body);
+        $id = $now->setTimezone(new \DateTimeZone('UTC'))->format('Ymd_His') . '_account_columns';
+        $files = ['contract/account.toml', "data/strata/$id/strata.toml"];
+        $parsed['fields'] = array_slice($parsed['fields'], count($current));
+        $j = new self($root);
+        try {
+            if ($current !== []) {
+                $j->rewrite($files[0], $body);
+            } else {
+                $j->create($files[0], $body);
+            }
+            $j->create($files[1], \Seha\Model\Models::accountStratumToml($parsed, $id));
+            return $files;
+        } catch (\Throwable $e) {
+            $j->undo();
+            throw $e;
+        }
     }
 
     /**

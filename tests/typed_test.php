@@ -18,6 +18,7 @@ $check = static function (bool $ok, string $what) use (&$fail): void {
 $root = rtrim((string) (getenv('TMPDIR') ?: sys_get_temp_dir()), '/') . '/seha-typed-' . bin2hex(random_bytes(6));
 mkdir("$root/contract/models", 0o755, true);
 file_put_contents("$root/seha.toml", "[project]\nname = \"demo\"\nlang = \"php\"\n");
+file_put_contents("$root/contract/account.toml", $c['account']);
 foreach ($c['models'] as $name => $body) {
     file_put_contents("$root/contract/models/$name.toml", $body);
 }
@@ -37,7 +38,16 @@ foreach ($c['want'] as $name => $want) {
     foreach ($r->getConstructor()->getParameters() as $p) {
         $params[$p->getName()] = $p;
     }
-    $check(count($params) === count($want['shape']['fields']), "$name field count");
+    $check(count($params) === count($want['shape']['fields']) + count($want['shape']['relations']), "$name field count");
+    foreach ($want['shape']['relations'] as $rel) {
+        $p = $params[$rel['name']] ?? null;
+        $check($p !== null && $p->isOptional() && $p->getType()->allowsNull(), "$name.{$rel['name']} relation");
+        $check($p === null || $p->getType()->getName() === ($rel['many'] ? 'array' : 'App\\Models\\' . $rel['type']), "$name.{$rel['name']} relation type");
+    }
+    foreach ($want['shape']['seams'] as $s) {
+        $m = $r->getMethod('seam' . Typed::typeName($s['name']));
+        $check(array_map(static fn($p) => $p->getName(), $m->getParameters()) === array_column($s['params'], 'name'), "$name seam {$s['name']}");
+    }
     foreach ($want['shape']['fields'] as $f) {
         $p = $params[$f['name']] ?? null;
         if ($p === null) {

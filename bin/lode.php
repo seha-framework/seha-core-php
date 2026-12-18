@@ -20,7 +20,7 @@ use Seha\I18n;
 
 require dirname(__DIR__) . '/src/autoload.php';
 
-const LODE_VERSION = '0.1.0';
+const LODE_VERSION = '0.1.1';
 
 /**
  * Starts the units of seha.toml other than this gateway (PHP, Python, or Go and Rust once built), each
@@ -972,7 +972,7 @@ try {
             break;
 
         case 'cut':
-            $cutUsage = I18n::t("usage:\n  lode cut route <id> --method M --path /v1/... --access public|session|scope\n                [--scopes a:b,c:d] [--reason \"...\"] [--rate 10/min/ip] [--status 201]\n  lode cut gallery <model>\n  lode cut handler <id>\n  lode cut model <name> --field name:type[:option...] [--field ...]\n  lode cut model <name> --sync\n  lode cut controller <resource> [--model m] [--page] [--path /...] [--access public|session|scope]\n                [--reason \"...\"] [--write-reason \"...\"] [--actions index,show,create,update,delete]");
+            $cutUsage = I18n::t("usage:\n  lode cut route <id> --method M --path /v1/... --access public|session|scope\n                [--scopes a:b,c:d] [--reason \"...\"] [--rate 10/min/ip] [--status 201]\n  lode cut gallery <model>\n  lode cut handler <id>\n  lode cut model <name> --field name:type[:option...] [--field ...]\n  lode cut model <name> --sync\n  lode cut account --field name:type[:option...] [--field ...]\n  lode cut controller <resource> [--model m] [--page] [--path /...] [--access public|session|scope]\n                [--reason \"...\"] [--write-reason \"...\"] [--actions index,show,create,update,delete]");
             if (count($args) < 2) {
                 fail($cmd, $cutUsage);
             }
@@ -987,8 +987,9 @@ try {
                 out('  ' . \Seha\Model\Typed::write($root, $set, $args[1]));
                 break;
             }
-            if ($args[0] === 'model') {
-                $rest = array_slice($args, 2);
+            if ($args[0] === 'model' || $args[0] === 'account') {
+                $account = $args[0] === 'account' || ($args[1] ?? '') === 'account';
+                $rest = array_slice($args, $args[0] === 'account' ? 1 : 2);
                 $specs = [];
                 for ($i = 0; $i < count($rest); $i += 2) {
                     if ($rest[$i] !== '--field' || !isset($rest[$i + 1])) {
@@ -1000,7 +1001,9 @@ try {
                     fail($cmd, $cutUsage);
                 }
                 try {
-                    $files = \Seha\Tools\Cut::model($root, $args[1], $specs);
+                    $files = $account
+                        ? \Seha\Tools\Cut::account($root, $specs)
+                        : \Seha\Tools\Cut::model($root, $args[1], $specs);
                 } catch (Throwable $e) {
                     fail($cmd, I18n::t("nothing was changed\n  ") . str_replace("\n", "\n  ", $e->getMessage()));
                 }

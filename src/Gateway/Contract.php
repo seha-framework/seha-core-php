@@ -59,8 +59,13 @@ final class Contract
             $label = is_string($rs['name'] ?? null) && $rs['name'] !== '' ? $rs['name'] : '#' . ($n + 1);
             try {
                 $routes = array_merge($routes, self::expand($rs, $c->models));
+                $with = array_values($rs['with'] ?? []);
+                $seams = array_values($rs['seam'] ?? []);
+                sort($with, SORT_STRING);
+                sort($seams, SORT_STRING);
                 $c->resources[] = ['name' => $rs['name'], 'model' => $rs['model'], 'page' => !self::isApiPath($rs['path']),
-                    'actions' => array_values(array_filter(self::ACTIONS, static fn($a) => in_array($a, $rs['actions'], true)))];
+                    'actions' => array_values(array_filter(self::ACTIONS, static fn($a) => in_array($a, $rs['actions'], true))),
+                    'with' => $with, 'seams' => $seams];
             } catch (\RuntimeException $e) {
                 $errs[] = \Seha\I18n::f('resource %s: %w', $label, $e->getMessage());
             }
@@ -322,7 +327,21 @@ final class Contract
     /** Reports a path under /v<N>/, answered in JSON. */
     public const ACTIONS = ['index', 'show', 'create', 'update', 'delete'];
     private const RESOURCE_KEYS = ['name', 'model', 'path', 'access', 'public_reason', 'public_write_reason', 'scopes',
-        'rate', 'actions'];
+        'rate', 'actions', 'with', 'seam'];
+
+    /** "+a+b" for the sorted, distinct names; null when a name repeats. @param mixed $names */
+    private static function suffix(mixed $names): ?string
+    {
+        if (!is_array($names)) {
+            return null;
+        }
+        $s = array_values(array_map('strval', $names));
+        sort($s, SORT_STRING);
+        if (count(array_unique($s)) !== count($s)) {
+            return null;
+        }
+        return $s === [] ? '' : '+' . implode('+', $s);
+    }
 
     /**
      * The routes of one [[resource]]: index, show, create, update, delete of a model.
@@ -369,6 +388,17 @@ final class Contract
                 throw new \RuntimeException($t('scopes.%s: no such action', (string) $a));
             }
         }
+        $rels = self::suffix($rs['with'] ?? []);
+        $seams = self::suffix($rs['seam'] ?? []);
+        if ($rels === null || $seams === null) {
+            throw new \RuntimeException($t('with and seam: repeated name'));
+        }
+        if ($rels !== '' && !isset($want['index']) && !isset($want['show'])) {
+            throw new \RuntimeException($t('with needs the index or show action'));
+        }
+        if ($seams !== '' && !isset($want['index'])) {
+            throw new \RuntimeException($t('seam needs the index action'));
+        }
         $idParam = ['id' => $models->models[$model]['key'] === 'serial' ? 'int' : 'uuid'];
         $access = $rs['access'] ?? '';
         $out = [];
@@ -384,8 +414,8 @@ final class Contract
                 $r['rate'] = $rs['rate'];
             }
             $r += match ($a) {
-                'index' => ['method' => 'GET', 'path' => $path, 'query' => Models::ref($model, 'query'), 'output' => Models::ref($model, 'list')],
-                'show' => ['method' => 'GET', 'path' => "$path/{id}", 'params' => $idParam, 'output' => Models::ref($model, '')],
+                'index' => ['method' => 'GET', 'path' => $path, 'query' => Models::ref($model, 'query') . $seams, 'output' => Models::ref($model, 'list') . $rels],
+                'show' => ['method' => 'GET', 'path' => "$path/{id}", 'params' => $idParam, 'output' => Models::ref($model, '') . $rels],
                 'create' => ['method' => 'POST', 'path' => $path, 'input' => Models::ref($model, 'create'), 'output' => Models::ref($model, '')],
                 'update' => ['method' => 'PATCH', 'path' => "$path/{id}", 'params' => $idParam, 'input' => Models::ref($model, 'update'), 'output' => Models::ref($model, '')],
                 default => ['method' => 'DELETE', 'path' => "$path/{id}", 'params' => $idParam, 'output' => Models::ref($model, 'deleted')],

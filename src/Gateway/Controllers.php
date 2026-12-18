@@ -69,6 +69,18 @@ final class Controllers
                 }
                 return $repo ??= new Repo($c->models, $rs['model'], $db !== null ? $db() : Db::shared(), $cursorKey);
             };
+            $with = $rs['with'] ?? [];
+            $seams = $rs['seams'] ?? [];
+            if (($with !== [] || $seams !== []) && $owner !== '' && $owner !== $me) {
+                $gw->refuse(I18n::f('resource %s: with and seam need a model of this unit', $name));
+                continue;
+            }
+            try {
+                $params = $c->models->seamParams($model, $seams);
+            } catch (\Seha\Model\ModelError $e) {
+                $gw->refuse(I18n::f('resource %s: %w', $name, $e->getMessage()));
+                continue;
+            }
             foreach ($rs['actions'] as $a) {
                 $fn = $actions[$a] ?? null;
                 if (is_callable($fn)) {
@@ -80,7 +92,7 @@ final class Controllers
                     $gw->refuse(I18n::f('resource %s: action %s: %w', $name, $a, $why));
                     continue;
                 }
-                $gw->handle("$name.$a", self::byDefault($a, $getRepo, $model['key'] === 'serial'));
+                $gw->handle("$name.$a", self::byDefault($a, $getRepo, $model['key'] === 'serial', $with, $seams, $params));
             }
         }
         foreach (array_keys($files) as $n) {
@@ -125,22 +137,26 @@ final class Controllers
     }
 
     /** @param \Closure(): (Repo|\Seha\Model\RemoteRepo) $repo */
-    private static function byDefault(string $action, \Closure $repo, bool $serial): \Closure
+    private static function byDefault(string $action, \Closure $repo, bool $serial, array $with = [], array $seams = [], array $params = []): \Closure
     {
         $id = static fn(Call $c): string|int => $serial ? (int) ($c->params['id'] ?? 0) : (string) ($c->params['id'] ?? '');
         return match ($action) {
-            'index' => static function (Call $c) use ($repo): array {
+            'index' => static function (Call $c) use ($repo, $with, $seams, $params): array {
                 $q = $c->query;
+                $args = array_intersect_key($q, $params);
+                $q = array_diff_key($q, $params);
                 $limit = (int) ($q['limit'] ?? Repo::DEFAULT_LIMIT);
                 $cursor = (string) ($q['cursor'] ?? '');
                 $order = (string) ($q['order'] ?? '');
                 $desc = ($q['desc'] ?? false) === true;
                 unset($q['limit'], $q['cursor'], $q['order'], $q['desc']);
-                [$rows, $next] = $repo()->list($q, $order, $desc, $cursor, $limit);
+                [$rows, $next] = $with === [] && $seams === []
+                    ? $repo()->list($q, $order, $desc, $cursor, $limit)
+                    : $repo()->list($q, $order, $desc, $cursor, $limit, $with, $seams, $args);
                 $c->paginate($next, $limit);
                 return ['items' => $rows];
             },
-            'show' => static fn(Call $c): array => $repo()->find($id($c)),
+            'show' => static fn(Call $c): array => $with === [] ? $repo()->find($id($c)) : $repo()->findWith($id($c), $with),
             'create' => static fn(Call $c): array => $repo()->create($c->input()),
             'update' => static fn(Call $c): array => $repo()->update($id($c), $c->input()),
             default => static fn(Call $c): array => $repo()->delete($id($c)),
